@@ -681,3 +681,113 @@ How many runs ended each way:
 - **Integrity:** no duplicate keys, orphans, missing lineage, wrong value order or test data. The 11,534 earlier readings are identical to before.
 - **Files:** the three earlier snapshots have the same checksums. No throwaway database or test process was left.
 - **After the password change:** all tests and checks were repeated with the same results.
+
+## Step 8: Analytics SQL and views
+
+**Status: complete.** No errors were found in the guide's code. The points below are about reading the results correctly.
+
+- Create or update the views: `python src/apply_schema.py`
+- Refresh the daily summary after new data is loaded: `python src/refresh_views.py`
+- Run the analysis queries (PowerShell): `Get-Content queries\analytics.sql | docker exec -i aqi_postgres psql -U aqi_user -d aqi`
+
+Values are still in the source's unverified units. They can be compared with each other, but they are not concentrations and must not be turned into AQI categories.
+
+### 1. The daily summary is out of date after every load
+
+- **Why:** `mv_station_daily` is a stored result. `run_pipeline.py` does not refresh it.
+- **What to do:** Run `refresh_views.py` after each load. The other four views are always current.
+- **Test:** `test_daily_view_changes_only_after_refresh`
+
+### 2. "Latest reading" can be old
+
+- **Observed:** `v_latest_reading` has 3,966 rows, and 144 of them are not from the latest hour. They belong to 21 stations that did not report in it. For 12 of those, the newest reading is from 26 December, 30 hours earlier.
+- **Why:** The view keeps the newest reading of each station and pollutant, whenever it was.
+- **What to do:** Check `observed_at_ist`, or filter on the latest hour as queries 1, 2, 4 and 5 do.
+
+### 3. A daily mean covers only one or two hours
+
+- **Observed:** The data has 4 hours: one on 26 December, two on 27 December and one on 28 December.
+- **What to do:** Read `day_mean` together with `hours_with_value`. The days cannot be compared fairly until the pipeline runs every hour.
+
+### 4. "Change since previous" is not always an hourly change
+
+- **Why:** `LAG` uses the previous row, however old it is. Here the gaps are 22 hours, 1 hour and 7 hours.
+- **What to do:** Look at the times of both rows.
+
+### 5. Coimbatore has no particulate values
+
+- **Observed:** Its only station, SIDCO Kurichi, reported NA for PM2.5, PM10 and CO in all four hours, so those values are empty and not zero.
+
+### Change to the guide's test fixture
+
+The tests reuse `throwaway_database()` from Step 7 instead of the simpler copy in the guide. Two tests were added: the latest view shows NA instead of an older value, and all seven queries run in read-only mode.
+
+### Results (2026-12-28)
+
+- **Views:** the migration ran twice without errors. The refresh gave 11,585 rows both times.
+- **Independent check:** the numbers in queries 5 and 6, and the row count of the daily summary, were recalculated from the four raw files without using the database. They match.
+- **Tests:** 193 passed, 0 failed, 0 skipped, plus 17 subtests. Eight are new.
+- **Existing data:** unchanged.
+
+Query 3, Coimbatore over time:
+
+```text
+           station_name            | pollutant |   observed_at_ist   | avg_value | change_since_previous
+-----------------------------------+-----------+---------------------+-----------+-----------------------
+ SIDCO Kurichi, Coimbatore - TNPCB | CO        | 2026-12-26 20:00:00 |           |
+ SIDCO Kurichi, Coimbatore - TNPCB | CO        | 2026-12-27 18:00:00 |           |
+ SIDCO Kurichi, Coimbatore - TNPCB | CO        | 2026-12-27 19:00:00 |           |
+ SIDCO Kurichi, Coimbatore - TNPCB | CO        | 2026-12-28 02:00:00 |           |
+ SIDCO Kurichi, Coimbatore - TNPCB | NH3       | 2026-12-26 20:00:00 |      1.00 |
+ SIDCO Kurichi, Coimbatore - TNPCB | NH3       | 2026-12-27 18:00:00 |      1.00 |                  0.00
+ SIDCO Kurichi, Coimbatore - TNPCB | NH3       | 2026-12-27 19:00:00 |      1.00 |                  0.00
+ SIDCO Kurichi, Coimbatore - TNPCB | NH3       | 2026-12-28 02:00:00 |      2.00 |                  1.00
+ SIDCO Kurichi, Coimbatore - TNPCB | NO2       | 2026-12-26 20:00:00 |     23.00 |
+ SIDCO Kurichi, Coimbatore - TNPCB | NO2       | 2026-12-27 18:00:00 |     23.00 |                  0.00
+ SIDCO Kurichi, Coimbatore - TNPCB | NO2       | 2026-12-27 19:00:00 |     23.00 |                  0.00
+ SIDCO Kurichi, Coimbatore - TNPCB | NO2       | 2026-12-28 02:00:00 |     21.00 |                 -2.00
+ SIDCO Kurichi, Coimbatore - TNPCB | OZONE     | 2026-12-26 20:00:00 |     20.00 |
+ SIDCO Kurichi, Coimbatore - TNPCB | OZONE     | 2026-12-27 18:00:00 |     20.00 |                  0.00
+ SIDCO Kurichi, Coimbatore - TNPCB | OZONE     | 2026-12-27 19:00:00 |     20.00 |                  0.00
+ SIDCO Kurichi, Coimbatore - TNPCB | OZONE     | 2026-12-28 02:00:00 |     20.00 |                  0.00
+ SIDCO Kurichi, Coimbatore - TNPCB | PM10      | 2026-12-26 20:00:00 |           |
+ SIDCO Kurichi, Coimbatore - TNPCB | PM10      | 2026-12-27 18:00:00 |           |
+ SIDCO Kurichi, Coimbatore - TNPCB | PM10      | 2026-12-27 19:00:00 |           |
+ SIDCO Kurichi, Coimbatore - TNPCB | PM10      | 2026-12-28 02:00:00 |           |
+ SIDCO Kurichi, Coimbatore - TNPCB | PM2.5     | 2026-12-26 20:00:00 |           |
+ SIDCO Kurichi, Coimbatore - TNPCB | PM2.5     | 2026-12-27 18:00:00 |           |
+ SIDCO Kurichi, Coimbatore - TNPCB | PM2.5     | 2026-12-27 19:00:00 |           |
+ SIDCO Kurichi, Coimbatore - TNPCB | PM2.5     | 2026-12-28 02:00:00 |           |
+ SIDCO Kurichi, Coimbatore - TNPCB | SO2       | 2026-12-26 20:00:00 |     14.00 |
+ SIDCO Kurichi, Coimbatore - TNPCB | SO2       | 2026-12-27 18:00:00 |     15.00 |                  1.00
+ SIDCO Kurichi, Coimbatore - TNPCB | SO2       | 2026-12-27 19:00:00 |     15.00 |                  0.00
+ SIDCO Kurichi, Coimbatore - TNPCB | SO2       | 2026-12-28 02:00:00 |     15.00 |                  0.00
+(28 rows)
+```
+
+Query 5, mean and median in the latest hour:
+
+```text
+ pollutant | stations_with_value | mean_value | median_value | max_value
+-----------+---------------------+------------+--------------+-----------
+ CO        |                 519 |       54.2 |           50 |    173.00
+ NH3       |                 466 |        6.7 |            5 |     37.00
+ NO2       |                 518 |       31.5 |           27 |    199.00
+ OZONE     |                 512 |       20.6 |           15 |    146.00
+ PM10      |                 515 |      131.9 |          120 |    363.00
+ PM2.5     |                 509 |      156.5 |          135 |    420.00
+ SO2       |                 491 |       16.0 |           11 |    105.00
+(7 rows)
+```
+
+Query 6, coverage for every hour loaded:
+
+```text
+      hour_ist       | stations | readings | readings_missing | pct_missing
+---------------------+----------+----------+------------------+-------------
+ 2026-12-26 20:00:00 |      563 |     3899 |              298 |         7.6
+ 2026-12-27 18:00:00 |      552 |     3792 |              265 |         7.0
+ 2026-12-27 19:00:00 |      549 |     3843 |              259 |         6.7
+ 2026-12-28 02:00:00 |      546 |     3822 |              292 |         7.6
+(4 rows)
+```
