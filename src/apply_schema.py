@@ -1,23 +1,25 @@
-"""Step 3: create the tables from sql/001_schema.sql.
-Safe to run again.
-"""
+"""Create or update the tables by running every file in sql/ in order. Safe
+to run again."""
 
 from pathlib import Path
 
 import psycopg
 from dotenv import load_dotenv
+
 from check_db import get_conninfo
 
-SCHEMA_FILE = Path("sql/001_schema.sql")
+SQL_DIR = Path("sql")
 
 
 def main() -> None:
     load_dotenv()
 
-    sql = SCHEMA_FILE.read_text(encoding="utf-8")
+    files = sorted(SQL_DIR.glob("*.sql"))
 
     with psycopg.connect(get_conninfo()) as conn:
-        conn.execute(sql)
+        for path in files:
+            conn.execute(path.read_text(encoding="utf-8"))
+            print(f"Applied {path.name}")
 
         tables = conn.execute(
             "SELECT table_name FROM information_schema.tables "

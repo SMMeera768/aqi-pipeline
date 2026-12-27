@@ -274,3 +274,211 @@ All 67 tests passed: 17 for ingestion, the 14 original transformation tests and 
 - **`Decimal` accepts underscores:** `"1_000"` is read as 1000. This has not appeared in the data.
 - **Conflicts between files are not checked:** the transformation reads one file at a time. Step 5 must handle readings that already exist and stations whose details have changed.
 - **`source_file` is the path as typed:** run the script from the project root with relative paths to keep it consistent.
+
+## Step 5: Loading into PostgreSQL
+
+Step 5 loads one snapshot at a time in a single transaction. Loading the same file again changes nothing.
+
+- Create or update the tables: `python src/apply_schema.py`
+- Load the newest snapshot: `python src/load.py`
+- Load another file: `python src/load.py data/raw/2026-12-26/aqi_150922.json`
+- Run all tests: `python -m pytest -v`. The database tests need Docker running. A skipped test is not a passed test.
+
+### 1. An older fetch could overwrite a value that a newer fetch had confirmed
+
+**Problem:** The same reading was fetched at 14:00 (average 23), 16:00 (still 23) and 15:00 (22), and loaded in that order. The stored value became 22, although the newest fetch said 23.
+
+**Original error message:** None from the database. The new test failed with `AssertionError: assert Decimal('22.00') == 23`.
+
+**Root cause (confirmed):** `UPSERT_READINGS` skips a reading whose values did not change, so its `fetched_at` stayed at 14:00. The 15:00 fetch then looked newer.
+
+**Investigation:** Wrote a test for this sequence and ran it against the original code.
+
+**Original code:** No statement recorded that a newer fetch had confirmed a value.
+
+**Modified code:** A second statement runs straight after `UPSERT_READINGS`:
+
+```sql
+UPDATE fact_reading AS f
+SET source_file = %(source_file)s,
+    fetched_at = %(fetched_at)s
+FROM stage_reading s
+JOIN dim_station d ON d.station_name = s.station_name
+JOIN dim_pollutant p ON p.code = s.pollutant_code
+WHERE f.station_id = d.station_id
+AND f.pollutant_id = p.pollutant_id
+AND f.observed_at = s.observed_at
+AND COALESCE(f.fetched_at, '-infinity') < %(fetched_at)s
+```
+
+**Solution:** `source_file` and `fetched_at` now name the newest snapshot that contained the current values. `loaded_at` still shows when the values were last written. The loader reports these rows as `readings_confirmed`. `UPSERT_READINGS` itself did not change.
+
+**Reason for modification:** Without it, the rule "older data never overwrites newer data" was not always true.
+
+**Trade-off:** The first snapshot that contained a value is no longer recorded once a newer one confirms it. Keeping both would need another column.
+
+**Verification:** The test failed before and passes now. Loading the same file again still reports 0 inserted, 0 updated and 0 confirmed.
+
+**Learning outcome:** "When did this value change?" and "when was it last confirmed?" are different questions.
+
+**Status:** Resolved.
+
+### 2. A `fetched_at` without a timezone was accepted
+
+**Problem:** `2026-12-27T14:00:00` was accepted, although it does not say which timezone it means. No real snapshot is affected: all three include `+00:00`.
+
+**Original error message:** None from Python. The new test failed with `DID NOT RAISE ValueError`.
+
+**Root cause (confirmed):** `datetime.fromisoformat()` accepts text without a timezone. PostgreSQL would then assume the session's timezone.
+
+**Investigation:** Tested missing, invalid, timezone-free, UTC and +05:30 values.
+
+**Original code:**
+
+```python
+return data["records"], datetime.fromisoformat(data["fetched_at"])
+```
+
+**Modified code:**
+
+```python
+fetched_at = datetime.fromisoformat(data["fetched_at"])
+
+if fetched_at.tzinfo is None:
+    raise ValueError(f"fetched_at has no timezone: {data['fetched_at']}")
+
+return data["records"], fetched_at
+```
+
+**Solution:** Such a file is refused. Missing and invalid values already raised an error.
+
+**Reason for modification:** `fetched_at` decides which data wins, so it must not be ambiguous.
+
+**Verification:** Six tests cover accepted and refused values.
+
+**Learning outcome:** A time without a timezone does not identify one exact moment.
+
+**Status:** Resolved.
+
+### 3. The same file could have two names
+
+**Problem:** Loading a file by its relative path and then by its full path stored its rejected records twice.
+
+**Original error message:** None. A check in a temporary database found 2 stored rejections instead of 1.
+
+**Root cause (confirmed):** The name was saved exactly as typed, and old rejections are deleted by that name.
+
+**Investigation:** Loaded the same rejected record under both paths, before and after the change.
+
+**Original code:** `source_file = path.as_posix()`
+
+**Modified code:** `source_file = source_name(path)`. The new function returns the path from the project folder.
+
+**Solution:** Every way of typing the path gives `data/raw/...`. Files outside the project keep their full path.
+
+**Reason for modification:** Replacing rejections only works if a file always has the same name.
+
+**Verification:** The check now finds 1 rejection. A test covers relative, full and `..` paths. Loading the newest snapshot by its full path changed nothing.
+
+**Learning outcome:** An identifier needs one standard form.
+
+**Status:** Resolved.
+
+### 4. Tests would have been skipped when the password was wrong
+
+**Problem:** The test fixture skipped the database tests after any connection error, including a wrong password or database name.
+
+**Original error message:** `password authentication failed for user "aqi_user"` and `database "nope" does not exist`. Both are `psycopg.OperationalError`, the same type as `Connection refused`.
+
+**Root cause (confirmed):** The fixture caught `OperationalError` and always skipped.
+
+**Investigation:** Connected with a wrong password, a wrong database name and an unused port, set for one process only.
+
+**Original code:**
+
+```python
+try:
+    connection = psycopg.connect(get_conninfo())
+except psycopg.OperationalError:
+    pytest.skip("PostgreSQL is not running")
+```
+
+**Modified code:**
+
+```python
+try:
+    socket.create_connection((os.environ["POSTGRES_HOST"],
+                              int(os.environ["POSTGRES_PORT"])), timeout=5).close()
+except OSError:
+    pytest.skip("PostgreSQL is not running")
+
+connection = psycopg.connect(get_conninfo())
+```
+
+**Solution:** The tests are skipped only if nothing is listening on the port. The tests also share one connection now, because each new one took about 2 seconds. Every test still rolls back.
+
+**Reason for modification:** A configuration mistake must not look like a harmless skip.
+
+**Verification:** With an unused port, 23 tests are skipped. With a wrong password, the same 23 report errors.
+
+**Learning outcome:** Catch the narrowest error that matches the situation you mean.
+
+**Status:** Resolved. A wrong host or port still looks like a stopped server, so check for skipped tests.
+
+### Migration results
+
+- `002_load_lineage.sql` added `fact_reading.source_file`, `fact_reading.fetched_at` and `dim_station.last_seen_at`.
+- Running `apply_schema.py` twice gave the same result. All constraints, seven pollutants and `unverified` units remain.
+- `apply_schema.py` prints `Applied ...` before the transaction commits. In a test with a broken fourth file, three files were reported as applied, but all of them were rolled back. Trust the output only if it ends with `Schema applied`.
+
+### Loading results
+
+The database started with 0 stations, 7 pollutants, 0 readings and 0 rejected records.
+
+| Metric | 2026-12-26 `aqi_150922` | 2026-12-27 `aqi_135713` | 2026-12-27 `aqi_140401` |
+|---|---:|---:|---:|
+| Raw records | 3,941 | 3,864 | 3,843 |
+| Clean readings | 3,899 | 3,792 | 3,843 |
+| Exact duplicates skipped | 42 | 72 | 0 |
+| New stations | 563 | 4 | 0 |
+| Updated stations | 0 | 548 | 549 |
+| Inserted readings | 3,899 | 3,792 | 3,843 |
+| Updated, confirmed or unchanged readings | 0 | 0 | 0 |
+| Rejected records | 0 | 0 | 0 |
+| Total stations afterwards | 563 | 567 | 567 |
+| Total readings afterwards | 3,899 | 7,691 | 11,534 |
+
+- Clean readings = inserted + updated + confirmed + unchanged.
+- "Updated stations" includes stations where only `last_seen_at` moved forward. That is the case for all of these.
+- All 11,534 stored readings match their source files in every field, after rounding to the column sizes. 822 have no values, and there are 3 different hours.
+
+### Loading the same files again
+
+| Reload | Inserted | Updated | Confirmed | Unchanged | Stations updated |
+|---|---:|---:|---:|---:|---:|
+| Newest | 0 | 0 | 0 | 3,843 | 0 |
+| Oldest | 0 | 0 | 0 | 3,899 | 0 |
+| Intermediate | 0 | 0 | 0 | 3,792 | 0 |
+
+Checksums of every row in `dim_station` and `fact_reading` were identical before and after.
+
+### Rollback test
+
+In a temporary database, a load updated one reading, added a station and a reading, and replaced a rejected record. `RuntimeError("test")` was raised just before the staging table was dropped. All of these changes were visible inside the transaction. Afterwards, every row was back to its previous content and no staging table was left. The error was injected from a test script, so `src/load.py` was never changed for it. The temporary database was deleted.
+
+The ID sequences did move forward (stations 1 to 3, readings 1 to 3, rejections 1 to 2). PostgreSQL does not roll sequences back, so gaps in ID numbers are normal.
+
+### Automated tests
+
+All 97 tests passed and none were skipped: 17 for ingestion, 50 for transformation and 30 for loading (7 original and 23 extra). They were also run after the real data was loaded, and did not change it.
+
+### Remaining limitations
+
+- **Carried forward:** units are unverified, IST is an assumption, and the first two snapshots are missing records.
+- **Equal `fetched_at`:** if two different files have the same `fetched_at`, the one loaded last wins. This is deliberate: it lets a file be reloaded after a cleaning rule is fixed.
+- **Rejected records are replaced on every load.** The contents stay the same, but `rejected_id` and `rejected_at` change.
+- **"Unchanged" includes ignored readings:** an older fetch with different values is counted as unchanged.
+- **A newer snapshot with missing coordinates would clear the stored ones.** This has not happened so far.
+- **Load one file at a time.** Two loads at once could deadlock, in which case PostgreSQL cancels one and rolls it back. Loading the same file twice at once could store its rejected records twice. This comes from reviewing the code and was not tested.
+- **ID numbers have gaps:** a reload uses up sequence numbers even when it inserts nothing.
+- **`xmax = 0`** is a PostgreSQL detail used to tell inserts from updates. It works in version 16 but is not standard SQL.
