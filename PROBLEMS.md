@@ -859,3 +859,36 @@ Index sizes on the benchmark database: `uq_reading` 112 MB, `fact_reading_pkey` 
 ### 3. CI must work without `.env` and without Step 6
 
 - **Simulated:** a copy with only committed files, no `.env`, the CI's environment variables and a fresh database: `ruff` clean, schema applied, 169 passed, 17 subtests passed.
+
+## Step 12: Dashboard and README
+
+**Status: complete in the cloud workspace; to be confirmed on the laptop.**
+
+- Run: `pip install -r requirements-dashboard.txt`, then `streamlit run src/dashboard.py`
+- `src/dashboard_data.py` holds the queries; `src/dashboard.py` is the page.
+- `README.md` describes the project, its results, how to run it and its limits.
+
+### 1. Coimbatore has no PM2.5, PM10 or CO values
+
+- **Why:** its only station reported NA for those in all four hours.
+- **Fix:** the page opens on Coimbatore with NO2, which has values, and shows a clear message instead of an empty chart when a city has only NA for a pollutant.
+- **Test:** `test_city_with_only_na_says_so_instead_of_an_empty_chart`
+
+### 2. The dashboard must never change data
+
+- **Fix:** every dashboard connection is opened with `default_transaction_read_only=on`.
+- **Test:** `test_dashboard_connection_cannot_change_data` (a `DELETE` fails with `ReadOnlySqlTransaction`).
+
+### 3. A Streamlit option is being removed
+
+- **Observed:** Streamlit 1.69 warned that `use_container_width` will be removed.
+- **Fix:** tables use `width="stretch"`.
+
+### Results
+
+On the four real snapshots: latest hour 28 Dec 2026, 02:00 IST; 546 stations reporting; 7.6% of readings NA; last run succeeded. 6 new tests in `tests/test_dashboard.py` run the page headless with Streamlit's `AppTest`. Full suite: 205 passed, 17 subtests passed; without the Step 6 files: 169 passed.
+
+### Not done
+
+- A screenshot of the dashboard and of the idempotent reload, for the README.
+- A CI badge in the README.
