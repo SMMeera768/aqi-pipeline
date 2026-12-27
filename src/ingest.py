@@ -12,7 +12,6 @@ from uuid import uuid4
 import requests
 from dotenv import load_dotenv
 
-
 RESOURCE_ID = "3b01bcb8-0b14-4abf-b6f2-c1bfd384ba69"
 BASE_URL = f"https://api.data.gov.in/resource/{RESOURCE_ID}"
 # One request must return everything: the API's record order changes between

@@ -837,3 +837,25 @@ Index sizes on the benchmark database: `uq_reading` 112 MB, `fact_reading_pkey` 
 ### Tests
 
 6 new tests in `tests/test_indexes.py`, using `throwaway_database()` from Step 7. Full suite: 199 passed, 17 subtests passed.
+
+## Step 11: Tests and CI
+
+**Status: CI file written and simulated.** The project is on GitHub since 2026-12-28, and every push to `master` starts a CI run. The results are in the repository's Actions tab.
+
+- Check code: `ruff check src tests`
+- CI file: `.github/workflows/ci.yml` runs `ruff` and `pytest` against a PostgreSQL 16 service container on every push to `master` and every pull request.
+
+### 1. Choosing lint rules
+
+- **Observed:** `ruff` with a broad rule set reported 47 findings, 25 of them long lines.
+- **Decision:** `ruff.toml` selects E, W, F, I and B with a 110-character limit. With those rules, 9 findings remained: 6 were fixed automatically (3 missing final newlines, import order in 3 files), 1 was a real unused loop variable in a new test, and the rest disappeared once `src` and `tests` were marked as the project's own code.
+- **Changed by the fixes:** `src/check_db.py`, `src/explore_raw.py`, `src/ingest.py`, `tests/test_load.py`, `tests/test_transform.py`. Only formatting and import order; the full suite still passed.
+
+### 2. Step 6 changes are mixed into `requirements.txt`
+
+- **Why:** `boto3` and `moto` (Step 6, uncommitted) are in the working copy of `requirements.txt`.
+- **Fix:** new tools go in separate files, so `requirements.txt` stays out of this commit: `requirements-dev.txt` (`ruff`) and `requirements-dashboard.txt` (`streamlit`).
+
+### 3. CI must work without `.env` and without Step 6
+
+- **Simulated:** a copy with only committed files, no `.env`, the CI's environment variables and a fresh database: `ruff` clean, schema applied, 169 passed, 17 subtests passed.

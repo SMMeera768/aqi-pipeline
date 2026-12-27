@@ -3,8 +3,7 @@ from decimal import Decimal
 
 import pytest
 
-from transform import (ValidationError, clean_record, parse_observed_at,
-                       station_conflicts, transform_snapshot)
+from transform import ValidationError, clean_record, parse_observed_at, station_conflicts, transform_snapshot
 
 
 def make_raw(**changes):

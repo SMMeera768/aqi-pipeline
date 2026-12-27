@@ -1,0 +1,69 @@
+# Step 11: on every push and pull request, check the code and run all tests
+# against a real PostgreSQL 16, the same version as docker-compose.yml.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+# A newer push to the same branch cancels the older run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: aqi_user
+          POSTGRES_PASSWORD: ci_only_password
+          POSTGRES_DB: aqi
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U aqi_user -d aqi"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    # Throwaway values for CI only. The real .env never leaves your laptop,
+    # and the tests never call the real API or AWS.
+    env:
+      POSTGRES_USER: aqi_user
+      POSTGRES_PASSWORD: ci_only_password
+      POSTGRES_DB: aqi
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: "5432"
+      DATA_GOV_API_KEY: not-a-real-key
+      S3_BUCKET: not-a-real-bucket
+      AWS_REGION: ap-south-1
+
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dashboard.txt -r requirements-dev.txt
+
+      - name: Check code style and common bugs
+        run: ruff check src tests
+
+      - name: Create the tables
+        run: python src/apply_schema.py
+
+      - name: Run all tests
+        run: python -m pytest -v

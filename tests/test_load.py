@@ -12,11 +12,10 @@ import psycopg
 import pytest
 from dotenv import load_dotenv
 
-from check_db import get_conninfo
 import load as load_module
+from check_db import get_conninfo
 from load import load_snapshot, read_snapshot
 from transform import transform_snapshot
-
 
 FETCHED = datetime(2026, 12, 27, 14, 0, tzinfo=timezone.utc)
 
