@@ -791,3 +791,49 @@ Query 6, coverage for every hour loaded:
  2026-12-28 02:00:00 |      546 |     3822 |              292 |         7.6
 (4 rows)
 ```
+
+## Step 9: Indexes and query performance
+
+**Status: complete in the cloud workspace; to be confirmed on the laptop.** The code was built and measured in Claude's cloud workspace (PostgreSQL 16) on a copy of this project, because the Linux workspace on the laptop could not start (it needs up to 17 GB of free disk).
+
+- Build the benchmark database: `python src/make_bench_db.py` (30 days, about 470 MB) or `python src/make_bench_db.py --days 7` for less disk
+- Time the queries: `python src/benchmark.py before`, apply `005_indexes.sql` to `aqi_bench`, then `python src/benchmark.py after`
+- Delete it afterwards: `docker exec aqi_postgres dropdb -U aqi_user aqi_bench`
+
+### Results (2,775,850 generated readings, median of 5 runs)
+
+| Query | Before | After | Plan after |
+| --- | --- | --- | --- |
+| Latest hour, top 10 PM2.5 | 222.54 ms | 0.55 ms (405x) | Index scan on `ix_fact_observed_pollutant` |
+| Data quality, last 24 hours | 445.84 ms | 44.04 ms (10x) | Index scan on `ix_fact_observed_pollutant` |
+| Coimbatore history | 319.58 ms | 258.54 ms (same) | Seq scan on `fact_reading` |
+| One station's latest readings | 7.71 ms | 8.08 ms (same) | Already used `uq_reading` |
+| Rejections for one file | 1.06 ms | 0.07 ms (15x) | Index scan on `ix_rejected_source_file` |
+
+Index sizes on the benchmark database: `uq_reading` 112 MB, `fact_reading_pkey` 59 MB, `ix_fact_observed_pollutant` 20 MB, `rejected_reading_pkey` 456 kB, `ix_rejected_source_file` 168 kB.
+
+### 1. The planner ignored a useful index for Coimbatore
+
+- **Observed:** with `random_page_cost = 4` (the default), the Coimbatore query read the whole table: 276.7 ms. With `random_page_cost = 1.1`, PostgreSQL chose a bitmap scan on its own: 98.3 ms.
+- **Why:** Coimbatore's rows are spread across the whole table, because data arrives hour by hour. The default cost assumes a spinning disk, where jumping between rows is expensive.
+- **Fix:** none in code. The setting is documented; making it permanent (`ALTER DATABASE aqi SET random_page_cost = 1.1;`) is left as a decision for the laptop.
+
+### 2. Parameters can't be sent with several statements at once
+
+- **Observed:** filling the benchmark database with `%(days)s` parameters failed, because psycopg sends parameterised SQL one statement at a time.
+- **Fix:** `fill_sql(stations, days)` builds the SQL text with `int()` around both values, so only whole numbers can be placed in it.
+- **Test:** `test_benchmark_data_obeys_the_real_constraints`
+
+### 3. Low disk space on the laptop
+
+- **Observed:** the laptop could not start a 17 GB workspace. The default benchmark database needs about 470 MB.
+- **Fix:** added `--days` to `make_bench_db.py`; 7 days uses about a quarter of the space.
+
+### 4. A random value per row needs a correlated subquery
+
+- **Why:** without `WHERE s.station_id > 0` inside the `LATERAL` subquery, PostgreSQL may compute `random()` once and give every reading the same value.
+- **Test:** `test_benchmark_data_obeys_the_real_constraints` also checks that the generated data passes every Step 3 constraint.
+
+### Tests
+
+6 new tests in `tests/test_indexes.py`, using `throwaway_database()` from Step 7. Full suite: 199 passed, 17 subtests passed.
