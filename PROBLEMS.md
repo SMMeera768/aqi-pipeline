@@ -840,7 +840,7 @@ Index sizes on the benchmark database: `uq_reading` 112 MB, `fact_reading_pkey` 
 
 ## Step 11: Tests and CI
 
-**Status: CI file written and simulated.** The project is on GitHub since 2026-12-28, and every push to `master` starts a CI run. The results are in the repository's Actions tab.
+**Status: CI file written and simulated.** The project is on GitHub since 2026-12-28, and every push to `master` starts a CI run. The first run passed (commit `29b53cd`), and the README has a badge that shows the latest result.
 
 - Check code: `ruff check src tests`
 - CI file: `.github/workflows/ci.yml` runs `ruff` and `pytest` against a PostgreSQL 16 service container on every push to `master` and every pull request.
@@ -891,4 +891,3 @@ On the four real snapshots: latest hour 28 Dec 2026, 02:00 IST; 546 stations rep
 ### Not done
 
 - A screenshot of the dashboard and of the idempotent reload, for the README.
-- A CI badge in the README.

@@ -1,5 +1,7 @@
 # India Air Quality Data Pipeline
 
+[![CI](https://github.com/SMMeera768/aqi-pipeline/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/SMMeera768/aqi-pipeline/actions/workflows/ci.yml)
+
 A Python and PostgreSQL pipeline that downloads hourly air-quality readings for about 550 monitoring
 stations across India from the government's open data API (data.gov.in, CPCB), cleans and checks every
 record, and loads it into a star-schema database that is safe to reload. Every run is recorded, the
