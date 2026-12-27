@@ -482,3 +482,202 @@ All 97 tests passed and none were skipped: 17 for ingestion, 50 for transformati
 - **Load one file at a time.** Two loads at once could deadlock, in which case PostgreSQL cancels one and rolls it back. Loading the same file twice at once could store its rejected records twice. This comes from reviewing the code and was not tested.
 - **ID numbers have gaps:** a reload uses up sequence numbers even when it inserts nothing.
 - **`xmax = 0`** is a PostgreSQL detail used to tell inserts from updates. It works in version 16 but is not standard SQL.
+
+## Step 7: Pipeline run history
+
+**Status: complete. Built and tested without AWS. Step 6 is still open.**
+
+- Run everything (API, raw file, clean, load): `python src/run_pipeline.py`
+- Load an existing snapshot instead: `python src/run_pipeline.py --file <path>`
+- Exit codes: 0 success, 1 failure, 2 skipped because another run was active.
+- Every run adds one row to `pipeline_run`. Times below are in UTC.
+
+The first seven tests from the guide passed on the original code. Problems 1 to 6 were confirmed with failing tests or a direct check before they were fixed. Problem 7 was found by reading the code.
+
+### 1. Errors could reveal secrets
+
+- **Expected:** An error can be stored and printed without revealing the API key or database password.
+- **Observed:** The original code stored and printed the full error text, and Python's traceback repeated it.
+- **Sanitized error:** `RuntimeError: HTTP 500 for https://.../x?api-key=[fake key]`
+- **Reproduction:** Made the loader raise an error containing fake secrets.
+- **Root cause:** `str(error)` was used without checking it.
+- **Solution:** `redact()` removes the two secret values, any `api-key=` or `password=` value, and web addresses. The command line prints a redacted traceback.
+- **Regression test:** `test_secrets_are_never_recorded_or_printed`, `test_ingest_failure_does_not_reveal_the_key`
+- **Result:** Fixed.
+- **Remaining limitation:** Only these two secrets are known by value. Any new secret must be added to `SECRETS`.
+
+#### The real database password was exposed
+
+- **What happened:** While this test was being written, a failing version printed the real local PostgreSQL password in the AI assistant's session. It was never in a project file, and the database only accepts connections from this computer.
+- **Cause:** The test put the real password into an error message, and a failing test prints its errors.
+- **Remediation (2026-12-28):** The password was changed with `\password` in `psql`, and then in `.env`. The database and its volume were kept.
+- **A false start:** After the first attempt, PostgreSQL and `.env` both still had the old password. `check_db.py` still connected, because it only shows that the two match.
+- **Verification:** The new password is accepted, the old one is rejected, and neither is in any file that Git tracks or could add.
+- **Prevention:** The test now uses a fake password.
+- **Lesson:** `POSTGRES_PASSWORD` sets the password only when the volume is first created. Changing `.env` later does not change it in PostgreSQL. To prove a change worked, check that the old password fails.
+
+### 2. A password containing a space broke the connection and leaked
+
+- **Expected:** Any password works.
+- **Observed:** With `fake part2` as the password, the connection failed and the error contained `part2`.
+- **Exact error:** `ProgrammingError: missing "=" after "part2" in connection info string`
+- **Reproduction:** Connected with that password. The current real password is not affected.
+- **Root cause:** `get_conninfo()` joined the settings without escaping them.
+- **Solution:** It now uses psycopg's `make_conninfo()`.
+- **Regression test:** `test_password_with_spaces_and_quotes_is_escaped`
+- **Result:** Fixed. All existing tests still pass.
+- **Remaining limitation:** None known.
+
+### 3. A failed download did not say why
+
+- **Expected:** The history shows the reason, such as HTTP 403 or a timeout.
+- **Observed:** Every failure was recorded as `ingest.py failed with exit code 1`.
+- **Reproduction:** Replaced `ingest.py` with small scripts that fail in different ways.
+- **Root cause:** The output of `ingest.py` was captured and then ignored.
+- **Solution:** The last line of its error output, which is the error itself, is redacted and recorded.
+- **Regression test:** `test_the_reason_ingest_failed_is_recorded`
+- **Result:** Fixed. A real request with a dummy key recorded `API request failed: HTTP 403`.
+- **Remaining limitation:** Earlier log lines, such as retry attempts, are not kept.
+
+### 4. A failed run could show counts for data that was never saved
+
+- **Expected:** Counts describe saved data only.
+- **Observed:** When the connection was cut just before the commit, the run was `failed` with `readings_inserted: 1`, but the table was empty.
+- **Exact error:** `AdminShutdown: terminating connection due to administrator command`
+- **Reproduction:** Ended the loading connection between the load and the commit.
+- **Root cause:** The counts were stored inside the `with` block. The commit happens when the block ends.
+- **Solution:** The counts are stored after the block.
+- **Regression test:** `test_counts_are_not_recorded_if_the_commit_fails`
+- **Result:** Fixed.
+- **Remaining limitation:** See problem 5.
+
+### 5. A run could be recorded as failed after its data was saved
+
+- **Expected:** `failed` means nothing was loaded.
+- **Observed:** An error in the coverage check left the readings in the database and the run marked `failed`.
+- **Reproduction:** Made `coverage_warning()` raise an error.
+- **Root cause:** The check ran after the commit.
+- **Solution:** The check now runs before the load. If recording the success itself fails, the error says that the data was loaded.
+- **Regression test:** `test_coverage_check_that_fails_does_not_leave_loaded_data`, `test_failure_to_record_success_says_the_data_was_loaded`
+- **Result:** Fixed, except for one small gap.
+- **Remaining limitation:** The data and the run row are committed on two connections. If the process stops between those commits, the data is saved but the run later becomes `abandoned`. Loading the file again is safe and shows what was saved.
+
+### 6. A raw snapshot could be replaced or left half-written
+
+- **Expected:** Raw files are never replaced, and a file under its final name is complete.
+- **Observed:** Two saves in the same second replaced the first file. A save that was interrupted left a partial `.json` file.
+- **Reproduction:** Fixed the clock at one second, and stopped a write after 10 characters. Both used temporary folders.
+- **Root cause:** `save_raw()` wrote directly to the final name.
+- **Solution:** It writes a uniquely named `.part` file, then publishes it with `os.link`, as in Step 6. An existing file causes `FileExistsError`.
+- **Regression test:** `test_a_saved_snapshot_is_never_replaced`, `test_an_interrupted_save_leaves_nothing_behind`
+- **Result:** Fixed.
+- **Remaining limitation:** Needs a file system with hard links, such as NTFS or ext4.
+
+### 7. The guide's test fixture could leave a database behind
+
+- **Expected:** Every throwaway database is dropped, and tests are skipped only when PostgreSQL is not running.
+- **Observed (from reading the code):** `DROP DATABASE` came after `yield` without `try/finally`, so a failed migration would skip it. Any connection error without the word "password" caused a skip.
+- **Solution:** The fixture uses `try/finally`, checks the port first like the Step 5 tests, and lets every other error fail the test. It drops only the name it created.
+- **Regression test:** `test_throwaway_database_is_dropped_when_a_migration_fails`
+- **Result:** The new fixture passes. The guide's version was not run with a broken migration.
+- **Found on the way:** The first version of this test compared all databases, so it failed once when two test runs overlapped. It now checks only the database it created.
+- **Remaining limitation:** The tests need a user with the `CREATEDB` permission. `aqi_user` already has it. If the test process is killed, a database named `aqi_test_...` can remain.
+
+### Added: retry on HTTP 429 (planned in Step 2)
+
+HTTP 429 means "too many requests". It used to fail at once.
+
+| API answer | What `fetch_page()` does |
+|---|---|
+| 429 with `Retry-After` of 60 seconds or less, as a number or a date | Waits that long, then tries again |
+| 429 without a usable `Retry-After` | Uses the normal waits of 2 and 4 seconds |
+| 429 asking for more than 60 seconds | Fails at once and says how long the API asked for |
+| 429 three times | Gives up |
+| 400, 401, 403, 404 and other 4xx | Fails at once, as before |
+
+Tested only with simulated answers. The older test that expected 429 to fail at once now checks 422 instead, because the behaviour changed on purpose.
+
+### How runs behave
+
+- **One at a time:** `pg_try_advisory_lock(72026)` belongs to the tracking connection and is released when that connection closes, even after a crash. The lock applies to one database only.
+- **Only `run_pipeline.py` uses the lock.** Running `ingest.py`, `load.py` or `backfill.py` directly is not blocked. If another `ingest.py` saves a file at the same time, the run stops with "expected 1 new snapshot, found 2".
+- **Coverage warning:** exactly 80% gives no warning; below 80% does. It never stops a load. The baseline is the last successful run, including `--file` runs, so an old file or a low run becomes the next baseline. After a lasting drop, only the first run warns.
+- **`--file` with `--mode scheduled`** is recorded as `file`.
+- **A typing mistake on the command line** also exits with 2, because that is Python's standard code for wrong arguments. No row is added.
+- **If PostgreSQL is not reachable,** nothing can be recorded. The command prints the error and exits with 1.
+
+### Interruption test (throwaway database, stand-in for `ingest.py`)
+
+| Test | `ingest.py` process | Lock | Row |
+|---|---|---|---|
+| Real Ctrl+C | Stopped | Released | `running`, then `abandoned` by the next run |
+| Process killed by force | **Kept running until it finished** | Released | `running`, then `abandoned` by the next run |
+
+The first Ctrl+C attempt was not valid: the signal never arrived because the test session ignores Ctrl+C. The table shows the corrected test. After a forced kill, a real `ingest.py` could still save a complete snapshot that no run has loaded. Load it with `--file`.
+
+### Four ways a run can stop
+
+| What happens | Data | Run row | `ingest.py` process |
+|---|---|---|---|
+| Ctrl+C | Anything not yet committed is rolled back | Stays `running`; the next run marks it `abandoned` | Stopped in the test |
+| Parent process killed by force | Anything not yet committed is rolled back | Same as Ctrl+C | **Not stopped.** It can finish and save a snapshot |
+| Error before the data is committed | Rolled back, nothing saved | `failed`, with no load counts | Already finished, or it caused the error |
+| Error after the data is committed | **Saved** | Stays `running`, then `abandoned`; the error says the data was loaded | Already finished |
+
+So `abandoned` does not prove that nothing was saved. To find out, load the same file again: readings that were already saved are not inserted a second time. Ctrl+C and the forced kill were tested during the download, not during the load.
+
+### Real runs (2026-12-27 UTC)
+
+| Run | What | Result |
+|---|---|---|
+| 1 | `--file data/raw/2026-12-27/aqi_140401.json` | 3,843 unchanged, nothing inserted, 549 stations |
+| 2 | Live API | 3,822 inserted, 546 stations, no warning |
+| 3 | Dummy API key, set for that process only | `failed`, exit code 1, HTTP 403 |
+| 4 | Lock held by another connection | `skipped`, exit code 2 |
+
+Runs 3 and 4 changed no readings, stations or files. No abandoned row was created in the real database.
+
+The live run saved `data/raw/2026-12-27/aqi_212153.json`: 1,404,847 bytes, SHA-256 `e4435d7bb1ff4548e54564aed27f2f8be8362361da19553c64a17a1ca04810c1`, fetched 21:21:53. All 3,822 records were clean, with 0 duplicates and 0 rejected. They cover one hour, 20:30 UTC (02:00 IST), and 292 have no measurement. 546 stations had their last-seen time updated.
+
+### History queries
+
+Last 10 runs. `finished_at - started_at` gives the duration, and `->>` reads one value from the JSON counts as text. Failed and skipped runs have no counts because they loaded nothing.
+
+```text
+ run_id | run_mode |  status   |       started       |      took       |             source_file             | clean | stations | inserted | error
+--------+----------+-----------+---------------------+-----------------+-------------------------------------+-------+----------+----------+-------
+      4 | file     | skipped   | 2026-12-27 21:22:34 | 00:00:00        |                                     |       |          |          | another run was in progress
+      3 | manual   | failed    | 2026-12-27 21:22:21 | 00:00:01.483566 |                                     |       |          |          | RuntimeError: ingest.py failed with exit code 1: RuntimeError: API request failed: HTTP 403
+      2 | manual   | succeeded | 2026-12-27 21:21:39 | 00:00:17.604902 | data/raw/2026-12-27/aqi_212153.json |  3822 |      546 | 3822     |
+      1 | file     | succeeded | 2026-12-27 21:20:44 | 00:00:02.380348 | data/raw/2026-12-27/aqi_140401.json |  3843 |      549 | 0        |
+```
+
+The empty `warning` column is left out here.
+
+Coverage compared with the previous successful run. `LAG()` reads the row before; the first row has none. `run_id` was added to its order in case two runs start at the same moment.
+
+```text
+ run_id | stations | change_vs_previous
+--------+----------+--------------------
+      1 |      549 |
+      2 |      546 |                 -3
+```
+
+How many runs ended each way:
+
+```text
+  status   | runs |       latest
+-----------+------+---------------------
+ failed    |    1 | 2026-12-27 21:22:21
+ skipped   |    1 | 2026-12-27 21:22:34
+ succeeded |    2 | 2026-12-27 21:21:39
+```
+
+### Final checks
+
+- **Tests:** 185 passed, 0 failed, 0 skipped, plus 17 subtests: 26 ingestion, 50 transformation, 30 loading, 36 storage (Step 6) and 43 pipeline runs.
+- **Migration:** applied twice with no errors. There are now five tables.
+- **Database:** 567 stations, 7 pollutants (units still `unverified`), 15,356 readings, 0 rejected, 1,114 readings without measurements, 4 observation times.
+- **Integrity:** no duplicate keys, orphans, missing lineage, wrong value order or test data. The 11,534 earlier readings are identical to before.
+- **Files:** the three earlier snapshots have the same checksums. No throwaway database or test process was left.
+- **After the password change:** all tests and checks were repeated with the same results.

@@ -5,7 +5,9 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
+from uuid import uuid4
 
 import requests
 from dotenv import load_dotenv
@@ -19,6 +21,7 @@ PAGE_SIZE = 5000
 MAX_RETRIES = 3
 TIMEOUT_SECONDS = 30
 SETTLE_SECONDS = 10
+MAX_RETRY_AFTER = 60  # if the API asks for a longer wait, stop instead
 KEY_FIELDS = ("station", "pollutant_id", "last_update")
 RAW_DIR = Path("data/raw")
 
@@ -32,8 +35,27 @@ logger = logging.getLogger(__name__)
 
 
 
+def retry_after(response) -> int | None:
+    """Seconds the API asks us to wait, or None if it doesn't say so clearly."""
+
+    value = response.headers.get("Retry-After", "")
+
+    if value.isascii() and value.isdigit():
+        return int(value)
+
+    try:
+        when = parsedate_to_datetime(value)
+    except ValueError:
+        return None
+
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+
+    return max(0, round((when - datetime.now(timezone.utc)).total_seconds()))
+
+
 def fetch_page(api_key: str, offset: int) -> dict:
-    """Fetch one page. Retry network errors and 5xx; fail at once on 4xx."""
+    """Fetch one page. Retry network errors, 5xx and 429; fail at once on other 4xx."""
 
     params = {
         "api-key": api_key,
@@ -45,6 +67,8 @@ def fetch_page(api_key: str, offset: int) -> dict:
     last_error = None
 
     for attempt in range(1, MAX_RETRIES + 1):
+        wait = 2 ** attempt
+
         try:
             response = requests.get(
                 BASE_URL,
@@ -60,7 +84,20 @@ def fetch_page(api_key: str, offset: int) -> dict:
             last_error = type(error).__name__
 
         else:
-            if response.status_code < 500:
+            if response.status_code == 429:
+                last_error = "too many requests (HTTP 429)"
+                asked = retry_after(response)
+
+                if asked is not None:
+                    wait = asked
+
+                if wait > MAX_RETRY_AFTER:
+                    raise RuntimeError(
+                        f"API request failed: HTTP 429, and the API asks to "
+                        f"wait {wait} seconds. Try again later"
+                    )
+
+            elif response.status_code < 500:
                 if 400 <= response.status_code < 500:
                     raise RuntimeError(
                         f"API request failed: HTTP {response.status_code}"
@@ -68,7 +105,8 @@ def fetch_page(api_key: str, offset: int) -> dict:
                 response.raise_for_status()
                 return response.json()
 
-            last_error = f"server error {response.status_code}"
+            else:
+                last_error = f"server error {response.status_code}"
 
         logger.warning(
             "Attempt %d/%d failed at offset %d: %s",
@@ -76,7 +114,7 @@ def fetch_page(api_key: str, offset: int) -> dict:
         )
 
         if attempt < MAX_RETRIES:
-            time.sleep(2 ** attempt)
+            time.sleep(wait)
 
     raise RuntimeError(
         f"Gave up after {MAX_RETRIES} attempts "
@@ -170,10 +208,14 @@ def save_raw(records: list[dict]) -> Path:
         "records": records
     }
 
-    path.write_text(
-        json.dumps(payload, indent=2),
-        encoding="utf-8"
-    )
+    # Write under another name first, so a half-written file never looks finished.
+    part = path.with_name(f"{path.name}.{uuid4().hex}.part")
+
+    try:
+        part.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.link(part, path)  # unlike a rename, never replaces an existing file
+    finally:
+        part.unlink(missing_ok=True)
 
     return path
 
