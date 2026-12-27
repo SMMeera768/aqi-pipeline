@@ -132,3 +132,145 @@ Problems 1 to 3 did not require a change to the schema or the Python scripts.
 - **Evidence:** The values appear to be AQI sub-indices, not concentrations. They are all whole numbers from 0 to 500, and the median CO average is 41, which would be extremely high in mg/m3. This interpretation has not been officially verified.
 - **Solution:** Set all seven units to `'unverified'` in `sql/001_schema.sql`. The existing rows needed a separate `UPDATE`, because `ON CONFLICT (code) DO NOTHING` skips them.
 - **Rule for later steps:** Do not use these values as pollutant concentrations in any calculation until the unit is verified.
+
+## Step 4: Transform and validation
+
+Step 4 turns raw records into clean readings or rejected records. It writes nothing to the database.
+
+- Run it on the newest snapshot: `python src/run_transform.py`
+- Run it on another file: `python src/run_transform.py data/raw/2026-12-26/aqi_150922.json`
+- Run all tests: `python -m pytest -v`. The `unittest` command in Step 2 still works, but runs only the ingestion tests.
+
+### 1. pytest was not installed
+
+**Problem:** The new tests need pytest, which was not in the virtual environment.
+
+**Original error message:** `No module named pytest`
+
+**Root cause (confirmed):** The Step 2 tests use Python's built-in `unittest`, so pytest had never been needed.
+
+**Investigation:** Ran `python -m pytest --version` with the virtual environment's Python.
+
+**Solution:** Installed pytest and added `pytest>=8.0` to `requirements.txt`.
+
+**Reason for modification:** Anyone who installs from `requirements.txt` can now run the tests.
+
+**Verification:** pytest 9.2.0 runs both the pytest tests and the older `unittest` tests.
+
+**Learning outcome:** A tool installed by hand but missing from `requirements.txt` works on one computer only.
+
+**Status:** Resolved.
+
+### 2. Tests could not find `transform.py`
+
+**Problem:** `tests/test_transform.py` failed when run on its own.
+
+**Original error message:** `ModuleNotFoundError: No module named 'transform'`
+
+**Root cause (confirmed):** Python does not search `src/` by default. `tests/test_ingest.py` adds `src/` to the search path itself, but `tests/test_transform.py` does not.
+
+**Investigation:** Ran the new test file before and after adding `pytest.ini`.
+
+**Solution:** Created `pytest.ini`:
+
+```ini
+[pytest]
+pythonpath = src
+```
+
+**Reason for modification:** One setting covers every test file. `tests/test_ingest.py` did not need to change.
+
+**Verification:** All 31 baseline tests passed (17 ingestion and 14 transformation).
+
+**Learning outcome:** Python can only import modules from folders on its search path.
+
+**Status:** Resolved.
+
+### 3. Very large measurements passed validation but do not fit the database
+
+**Problem:** A measurement of 100,000,000 was accepted as clean, but PostgreSQL cannot store it. No real record is affected: the largest value so far is 500. This was found by reviewing the code against the schema.
+
+**Original error message (from PostgreSQL):** `numeric field overflow`
+
+**Root cause (confirmed):** The measurement columns are `NUMERIC(10, 2)`, which holds at most 99,999,999.99. The transformation had no matching check.
+
+**Investigation:** Converted test values to `NUMERIC(10, 2)` in a read-only database transaction.
+
+**Original code:**
+
+```python
+if any(v < 0 for v in present):
+    raise ValidationError("negative measurement")
+```
+
+**Modified code:**
+
+```python
+if any(v < 0 for v in present):
+    raise ValidationError("negative measurement")
+
+if any(v > MAX_MEASUREMENT for v in present):
+    raise ValidationError(f"measurement too large: the database limit is {MAX_MEASUREMENT}")
+```
+
+`MAX_MEASUREMENT` is `Decimal("99999999.99")`.
+
+**Solution:** Such a record is now rejected with a reason.
+
+**Reason for modification:** Without the check, one bad value could make a Step 5 insert fail. The limit comes from the column size, not from an assumption about what the values mean.
+
+**Verification:** The new test failed on the original code and passes now. The reports for all three snapshots did not change.
+
+**Learning outcome:** Validation should cover the limits of the place where the data will be stored.
+
+**Status:** Resolved.
+
+### Snapshot results
+
+| Metric | 2026-12-26 `aqi_150922` | 2026-12-27 `aqi_135713` | 2026-12-27 `aqi_140401` |
+|---|---:|---:|---:|
+| Raw records | 3,941 | 3,864 | 3,843 |
+| Clean readings | 3,899 | 3,792 | 3,843 |
+| Exact duplicates removed | 42 | 72 | 0 |
+| Rejected records | 0 | 0 | 0 |
+| Conflicting duplicate rejections | 0 | 0 | 0 |
+| Clean readings with no values (NA) | 298 | 265 | 259 |
+| Stations | 563 | 552 | 549 |
+| Stations with conflicting details | 0 | 0 | 0 |
+| Observed at (assumed IST) | 26 Dec 20:00 | 27 Dec 18:00 | 27 Dec 19:00 |
+| Raw = clean + duplicates + rejected | PASS | PASS | PASS |
+
+- No record was rejected, so there are no rejection reasons to list.
+- The raw files contain 299, 270 and 259 NA records. The clean counts are lower in the first two files because some NA records were duplicates.
+- Six or seven station names per file had extra spaces, which were removed. No two names became the same as a result.
+- No station has different details in different snapshots.
+- Removing duplicates does not bring back the records missing from the first two snapshots.
+
+### Corrupted timestamp test
+
+In a temporary copy of `aqi_140401.json`, one `last_update` value was changed to `27/12/2026 7pm`.
+
+- One record was rejected: `last_update has an unexpected format: '27/12/2026 7pm'`.
+- The rejection kept the full raw record and the source filename.
+- The other 3,842 records were still cleaned, and the counts added up.
+- The original file's SHA-256 hash did not change. The temporary copy was deleted.
+
+### Automated tests
+
+All 67 tests passed: 17 for ingestion, the 14 original transformation tests and 36 extra ones. The extra tests cover missing text fields, longitude, `NaN` and `Infinity`, every missing-value marker, all seven pollutant codes, spaces, missing or impossible timestamps, the measurement limit, empty snapshots, larger duplicate groups and station conflicts.
+
+### How duplicates are handled
+
+- Records are compared after cleaning, using every field and not only the measurements. The same reading with a different city or latitude is a conflict.
+- If any copy in a group conflicts, every copy is rejected, including those that match each other.
+- Invalid records are rejected before duplicates are compared. If one copy is invalid and another is valid, the valid one is kept. This is the original design, and a test records it.
+
+### Remaining limitations
+
+- **Units:** still unverified. The values must not be treated as concentrations.
+- **Timezone:** IST is still an assumption.
+- **Coordinates are rounded by the database:** 108-109 stations per snapshot have more than six decimal places, but the columns store six. The change is well under a metre. Step 5 must not compare raw and stored coordinates for exact equality.
+- **Measurements with more than two decimals would also be rounded.** All values so far are whole numbers.
+- **`Decimal` accepts underscores:** `"1_000"` is read as 1000. This has not appeared in the data.
+- **Conflicts between files are not checked:** the transformation reads one file at a time. Step 5 must handle readings that already exist and stations whose details have changed.
+- **`source_file` is the path as typed:** run the script from the project root with relative paths to keep it consistent.
